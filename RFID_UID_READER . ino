@@ -1,0 +1,54 @@
+#include <Wire.h>
+#include <Adafruit_PN532.h>
+
+#define SDA_PIN 21
+#define SCL_PIN 22
+
+Adafruit_PN532 nfc(SDA_PIN, SCL_PIN);
+
+void setup() {
+  Serial.begin(115200);
+
+  Wire.begin(SDA_PIN, SCL_PIN);
+
+  Serial.println("PN532 start ho raha hai...");
+
+  nfc.begin();
+
+  uint32_t versiondata = nfc.getFirmwareVersion();
+
+  if (!versiondata) {
+    Serial.println("PN532 nahi mila!");
+    while (1);
+  }
+
+  Serial.println("PN532 mil gaya!");
+
+  nfc.SAMConfig();
+
+  Serial.println("NFC card/tag ka wait...");
+}
+
+void loop() {
+  uint8_t uid[7];
+  uint8_t uidLength;
+
+  bool success = nfc.readPassiveTargetID(
+    PN532_MIFARE_ISO14443A,
+    uid,
+    &uidLength
+  );
+
+  if (success) {
+    Serial.print("UID: ");
+
+    for (uint8_t i = 0; i < uidLength; i++) {
+      if (uid[i] < 0x10) Serial.print("0");
+      Serial.print(uid[i], HEX);
+      Serial.print(" ");
+    }
+
+    Serial.println();
+    delay(1000);
+  }
+}
