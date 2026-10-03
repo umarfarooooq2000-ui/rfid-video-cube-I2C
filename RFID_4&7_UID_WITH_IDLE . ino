@@ -1,0 +1,105 @@
+#include <Wire.h>
+#include <Adafruit_PN532.h>
+
+#define SDA_PIN 21
+#define SCL_PIN 22
+
+Adafruit_PN532 nfc(SDA_PIN, SCL_PIN);
+
+// ---- Tag table ---------------------------------------------------------
+// Naya tag add karna ho to bas ek nayi line yahan daal do.
+// identifyTag() function mein kuch change karne ki zaroorat nahi.
+struct RfidTag {
+  const char *name;
+  char command;
+  uint8_t len;        // UID length - 4 (Mifare Classic/keyfobs) ya 7 (Ultralight/NTAG cards)
+  uint8_t uid[7];
+};
+
+RfidTag tags[] = {
+  {"Tag A",  'A', 4, {0xC3, 0xAD, 0xC4, 0x1C}},
+  {"Tag B",  'B', 4, {0x43, 0x2E, 0x3C, 0x1B}},
+  {"Tag C",  'C', 4, {0x91, 0x3C, 0xCD, 0x6D}},
+  {"Tag D",  'D', 4, {0x81, 0xF3, 0x78, 0x6D}},
+  {"Tag E",  'E', 4, {0x81, 0xD9, 0xFA, 0x6D}},
+  {"Tag F",  'F', 4, {0x99, 0x1A, 0xE1, 0x7A}},
+  {"Card G", 'G', 7, {0x04, 0x33, 0x31, 0xFA, 0x84, 0x78, 0x80}},
+};
+const uint8_t NUM_TAGS = sizeof(tags) / sizeof(tags[0]);
+
+// ---- State --------------------------------------------------------------
+char lastPrinted = 'X';        // Aakhri baar kya print hua tha
+bool tagPresent = false;       // Abhi tag reader ke saamne hai ya nahi
+unsigned long lastSeenTime = 0;
+
+#define REMOVE_DEBOUNCE 300    // Tag "hata diya gaya" maanne se pehle itna wait (ms)
+#define READ_TIMEOUT 50        // readPassiveTargetID ka internal timeout (ms)
+
+void setup() {
+  Serial.begin(115200);
+  Wire.begin(SDA_PIN, SCL_PIN);
+
+  Serial.println("PN532 start...");
+
+  nfc.begin();
+
+  uint32_t versiondata = nfc.getFirmwareVersion();
+  if (!versiondata) {
+    Serial.println("PN532 not found!");
+    while (1);
+  }
+
+  Serial.println("PN532 ready!");
+  nfc.SAMConfig();
+  Serial.println("Waiting for tag...");
+}
+
+void loop() {
+  uint8_t uid[7];
+  uint8_t uidLength;
+
+  // IMPORTANT: timeout pass kiya hai (default 1000ms hota hai),
+  // warna har loop iteration up to 1 second tak block ho sakta hai
+  // jab koi tag maujood na ho -> removal detect karna slow ho jata hai.
+  bool success = nfc.readPassiveTargetID(
+    PN532_MIFARE_ISO14443A,
+    uid,
+    &uidLength,
+    READ_TIMEOUT
+  );
+
+  if (success) {
+    lastSeenTime = millis();
+    char command = identifyTag(uid, uidLength);
+
+    // Naya tag event tabhi print karo jab:
+    //  - pehli baar koi tag aaya ho (tagPresent == false), YA
+    //  - ek alag tag laaya gaya ho (command != lastPrinted)
+    if (!tagPresent || command != lastPrinted) {
+      Serial.println(command);
+      lastPrinted = command;
+    }
+    tagPresent = true;
+
+  } else {
+    // Tag abhi nahi mil raha. Thoda wait karo taake quick flicker
+    // (misread) ko removal na samjha jaye.
+    if (tagPresent && (millis() - lastSeenTime >= REMOVE_DEBOUNCE)) {
+      tagPresent = false;
+      lastPrinted = 'X';   // <-- yeh reset karna zaroori hai, warna
+                            //     wahi tag dobara rakhne par print nahi hoga
+
+      Serial.println('Z');  // Tag uth gaya aur koi tag present nahi -> 'Z' bhejo
+    }
+  }
+}
+
+// Function: UID se tag identify karna (4-byte aur 7-byte dono UID chalte hain)
+char identifyTag(uint8_t *uid, uint8_t len) {
+  for (uint8_t i = 0; i < NUM_TAGS; i++) {
+    if (len == tags[i].len && memcmp(uid, tags[i].uid, len) == 0) {
+      return tags[i].command;
+    }
+  }
+  return 'X';
+}
