@@ -36,7 +36,7 @@ unsigned long lastSeenTime = 0;
 #define READ_TIMEOUT 50        // readPassiveTargetID ka internal timeout (ms)
 
 void setup() {
-  Serial.begin(115200);
+  Serial.begin(9600);
   Wire.begin(SDA_PIN, SCL_PIN);
 
   Serial.println("PN532 start...");
