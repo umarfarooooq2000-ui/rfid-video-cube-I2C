@@ -76,7 +76,9 @@ void loop() {
     //  - pehli baar koi tag aaya ho (tagPresent == false), YA
     //  - ek alag tag laaya gaya ho (command != lastPrinted)
     if (!tagPresent || command != lastPrinted) {
-      Serial.println(command);
+      Serial.print('*');
+      Serial.print(command);
+      Serial.println('#'); 
       lastPrinted = command;
     }
     tagPresent = true;
@@ -89,7 +91,7 @@ void loop() {
       lastPrinted = 'X';   // <-- yeh reset karna zaroori hai, warna
                             //     wahi tag dobara rakhne par print nahi hoga
 
-      Serial.println('Z');  // Tag uth gaya aur koi tag present nahi -> 'Z' bhejo
+      Serial.println("*Z#");  // Tag uth gaya aur koi tag present nahi -> 'Z' bhejo
     }
   }
 }
