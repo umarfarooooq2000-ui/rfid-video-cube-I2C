@@ -1,0 +1,1320 @@
+/* ============================================================================
+ *  PN532 (I2C) RFID reader  +  WiFi config portal   --   ESP32
+ *  ---------------------------------------------------------------------------
+ *  Serial protocol (BILKUL pehle jaisa, koi change nahi):
+ *      *<CMD>#   naya tag mila
+ *      *Z#       tag hata liya (abhi koi tag present nahi)
+ *      *X#       tag table mein nahi mila
+ *
+ *  Mobile se config (sirf AP mode -- koi home WiFi / STA nahi):
+ *      1) Phone ki WiFi se "RFID-Config" (pass: rfid1234) se connect karo
+ *      2) Browser mein kholo:  http://192.168.4.1
+ *
+ *  Web se kya kya ho sakta hai:
+ *      - Tag add / edit / delete (naam, command, UID)
+ *      - "Learn from tap": naya tag reader pe rakh do, UID khud bhar jayega
+ *      - Live events log  (*A# / *Z#) + PN532 status
+ *      - Setup AP (naam / password / IP), debounce, read timeout, serial baud
+ *      - Export / Import poori tag table (backup)
+ *
+ *  Libraries: Adafruit PN532 (Library Manager se). Baqi sab ESP32 core ke andar.
+ *  File: pn532_wifi_config.ino          Board: ESP32 Dev Module
+ * ==========================================================================*/
+
+#include <WiFi.h>
+#include <WebServer.h>
+#include <Preferences.h>
+#include <Wire.h>
+#include <Adafruit_PN532.h>
+#include <string.h>
+#include <stdio.h>
+
+/* ==========================================================================
+ *  WEB UI  (HTML + CSS + JS -- PROGMEM mein rehti hai)
+ *  ------------------------------------------------------------------------
+ *  tools/build.py ke zariye bahar nikaal / wapas inject kar sakte ho:
+ *      python3 tools/build.py extract   ->  webui/index.html
+ *      python3 tools/build.py inject    ->  webui/index.html wapas is file mein
+ *                                       ->  webui/preview.html (phone/laptop pe demo)
+ * ==========================================================================*/
+// ==== WEBUI:BEGIN ====
+static const char INDEX_HTML[] PROGMEM = R"HTMLEOF(<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0b1220">
+<title>RFID Reader</title>
+<style>
+:root{--bg:#0b1220;--card:#151e2e;--card2:#1d2940;--fg:#e8eefc;--mut:#8ea0bf;
+--acc:#4ade80;--acc2:#38bdf8;--line:#26334a;--danger:#f87171}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{margin:0;background:var(--bg);color:var(--fg);
+font:16px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
+padding:12px 12px calc(30px + env(safe-area-inset-bottom))}
+.wrap{max-width:720px;margin:0 auto}
+h1{font-size:19px;margin:6px 0 12px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+h2{font-size:13px;letter-spacing:.07em;text-transform:uppercase;color:var(--mut);margin:0 0 10px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;margin-bottom:12px}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.row.mt{margin-top:12px}
+.btn{appearance:none;border:1px solid var(--line);background:var(--card2);color:var(--fg);
+font:inherit;font-weight:650;padding:12px 14px;border-radius:11px;min-height:46px;flex:1 1 auto;cursor:pointer}
+.btn:active{transform:scale(.985)}
+.btn.primary{background:var(--acc);color:#06240f;border-color:transparent}
+.btn.danger{background:#3a1d24;color:#fca5a5;border-color:#5b2a34}
+.btn.sm{min-height:38px;padding:8px 12px;flex:0 0 auto;font-size:14px}
+label{display:block;margin:11px 0 0;font-size:13px;color:var(--mut)}
+input,textarea{width:100%;margin-top:5px;background:#0e1626;border:1px solid var(--line);
+color:var(--fg);border-radius:10px;padding:12px;font:inherit;font-size:16px}
+textarea{font:13px/1.5 ui-monospace,Menlo,monospace}
+.kv{display:grid;grid-template-columns:auto 1fr;gap:6px 12px;font-size:14px}
+.kv>div:nth-child(odd){color:var(--mut)}
+.tag{display:flex;gap:10px;align-items:center;padding:10px;border:1px solid var(--line);
+border-radius:12px;margin-bottom:8px;background:var(--card2)}
+.tag .cmd{font-weight:800;background:#0e1626;border:1px solid var(--line);border-radius:8px;
+padding:7px 9px;min-width:40px;text-align:center;color:var(--acc2);font-size:14px;word-break:break-all}
+.tag .meta{flex:1;min-width:0}
+.tag .nm{font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tag .uid{font:12px/1.35 ui-monospace,Menlo,monospace;color:var(--mut);word-break:break-all}
+.pill{font-size:12px;padding:4px 10px;border-radius:999px;background:#1f2f22;color:var(--acc);border:1px solid #2f4a35}
+.pill.off{background:#3a1d24;color:#fca5a5;border-color:#5b2a34}
+.live{display:flex;align-items:center;gap:10px;margin-top:12px;padding:12px;border-radius:12px;
+background:#0e1626;border:1px dashed var(--line)}
+.dot{width:12px;height:12px;border-radius:50%;background:#3a4a66;flex:0 0 auto}
+.dot.on{background:var(--acc);box-shadow:0 0 0 6px rgba(74,222,128,.15)}
+.ev{font:12.5px/1.65 ui-monospace,Menlo,monospace;max-height:220px;overflow:auto}
+.ev .t{color:var(--mut)}
+.ev .z{color:#fbbf24}
+.ev .x{color:#fca5a5}
+.hint{font-size:12.5px;color:var(--mut);margin-top:8px}
+.hint.bad{color:#fca5a5}
+hr{border:0;border-top:1px solid var(--line);margin:16px 0}
+.chip{display:inline-block;margin:6px 6px 0 0;padding:9px 12px;border-radius:10px;
+border:1px solid var(--line);background:#0e1626;font-size:14px}
+code{font:12.5px ui-monospace,Menlo,monospace;color:var(--acc2)}
+</style>
+</head>
+<body><div class="wrap">
+
+<h1>&#128225; RFID Reader <span class="pill off" id="online">connecting...</span></h1>
+
+<div class="card">
+  <h2>Status</h2>
+  <div class="kv">
+    <div>PN532</div><div id="stPn532">-</div>
+    <div>Present tag</div><div id="stPresent">-</div>
+    <div>Last event</div><div id="stLast">-</div>
+    <div>Setup AP</div><div id="stAp">-</div>
+    <div>Uptime</div><div id="stUp">-</div>
+    <div>Free RAM</div><div id="stHeap">-</div>
+  </div>
+  <div class="live"><span class="dot" id="liveDot"></span>
+    <span id="liveTxt">Place a tag on the reader...</span></div>
+</div>
+
+<div class="card">
+  <h2>Tags <span id="tagCount"></span></h2>
+  <div id="tagList"><div class="hint">loading...</div></div>
+  <button class="btn primary" id="addBtn">+ Add tag</button>
+</div>
+
+<div class="card" id="editor" hidden>
+  <h2 id="edTitle">Tag</h2>
+  <label>Name (max 19 characters)<input id="edName" maxlength="19" placeholder="Gate / Light 1"></label>
+  <label>Command (1-8 characters; 'X' and 'Z' are reserved)<input id="edCmd" maxlength="8" placeholder="A"></label>
+  <label>UID hex (4, 7 or 10 bytes)<input id="edUid" placeholder="C3 AD C4 1C"></label>
+  <div class="row mt">
+    <button class="btn sm" id="learnBtn">Learn from tap</button>
+    <span class="hint" id="learnHint" style="margin:0"></span>
+  </div>
+  <div class="row mt">
+    <button class="btn primary" id="saveTagBtn">Save</button>
+    <button class="btn" id="cancelTagBtn">Cancel</button>
+  </div>
+  <div class="hint bad" id="edErr"></div>
+</div>
+
+<div class="card">
+  <h2>Live events</h2>
+  <div class="ev" id="evList"><div class="hint">Nothing yet.</div></div>
+  <div class="hint">Only real reads appear here &mdash; the reader never invents events.</div>
+</div>
+
+<div class="card">
+  <h2>Setup AP</h2>
+  <div class="hint" style="margin-top:0">This device is its own Wi-Fi hotspot &mdash; connect to it and open the AP IP below.</div>
+  <label>Setup AP name</label>
+  <input id="apSsid" maxlength="31">
+  <label>Setup AP IP (private only: 192.168.x.x / 10.x.x.x / 172.16-31.x.x) &mdash; needs a reboot</label>
+  <input id="apIp" placeholder="192.168.4.1">
+  <label>Setup AP password (8+ characters) &mdash; leave empty to keep the current one</label>
+  <input id="apPass" type="password" placeholder="(empty = keep current)">
+  <div class="row mt">
+    <label style="flex:1;margin:0;font-size:14px;color:var(--fg)">
+    <input type="checkbox" id="apOpen" style="width:auto;margin:0 8px 0 0">Make the AP open (no password)</label>
+  </div>
+  <hr>
+  <label>Remove debounce (ms) &mdash; 50-5000</label>
+  <input id="debounce" type="number" inputmode="numeric">
+  <label>PN532 read timeout (ms) &mdash; 20-1000</label>
+  <input id="timeout" type="number" inputmode="numeric">
+  <label>Confirm reads (1-5) &mdash; same UID must be seen this many times in a row before it counts</label>
+  <input id="confirm" type="number" inputmode="numeric">
+  <label>Serial baud &mdash; needs a reboot</label>
+  <input id="baud" type="number" inputmode="numeric">
+  <div class="hint">Higher <b>confirm reads</b> = stray/phantom reads are ignored. 1 = event on the very first read (old behaviour). 2 is a good default.</div>
+  <div class="row mt">
+    <button class="btn primary" id="saveSetBtn">Save settings</button>
+    <button class="btn danger" id="rebootBtn">Reboot</button>
+  </div>
+  <div class="hint" id="setMsg"></div>
+</div>
+
+<div class="card">
+  <h2>Backup &amp; Restore</h2>
+  <div class="row"><button class="btn sm" id="expBtn">Export</button>
+  <button class="btn sm" id="impBtn">Import</button></div>
+  <textarea id="ioText" rows="7" placeholder="Tag A|A|C3 AD C4 1C&#10;Card G|G|04 33 31 FA 84 78 80"></textarea>
+  <div class="hint" id="ioMsg">Format: <code>name|CMD|UID hex</code> &mdash; one tag per line.</div>
+</div>
+
+<div class="hint" id="foot" style="text-align:center"></div>
+</div>
+
+<script>
+var $ = function(id){ return document.getElementById(id); };
+var tags = [], maxTags = 100, nextCmd = "", editing = -1, lastEv = 0, busy = false, setLoaded = false;
+
+function getJSON(u){
+  return fetch(u, {cache:'no-store'}).then(function(r){
+    if(!r.ok) throw new Error('HTTP ' + r.status);
+    return r.json();
+  });
+}
+function post(u, o){
+  return fetch(u, {
+    method:'POST',
+    headers:{'Content-Type':'application/x-www-form-urlencoded'},
+    body:new URLSearchParams(o || {})
+  }).then(function(r){
+    return r.json().catch(function(){ return {}; }).then(function(j){
+      if(!r.ok || j.ok === false) throw new Error(j.err || ('HTTP ' + r.status));
+      return j;
+    });
+  });
+}
+function fmtTime(ms){
+  var s = Math.floor(ms/1000), m = Math.floor(s/60);
+  return ('0'+m).slice(-2) + ':' + ('0'+(s%60)).slice(-2);
+}
+function online(isOn, txt){
+  var p = $('online');
+  p.className = 'pill' + (isOn ? '' : ' off');
+  p.textContent = txt;
+}
+
+/* ---------- tags ---------- */
+function renderTags(){
+  var box = $('tagList');
+  box.innerHTML = '';
+  var lim = maxTags || 100;
+  $('tagCount').textContent = '(' + tags.length + '/' + lim + ')';
+  $('addBtn').disabled = (tags.length >= lim);
+  if(!tags.length){
+    box.innerHTML = '<div class="hint">No tags yet. Add one below.</div>';
+    return;
+  }
+  tags.forEach(function(t){
+    var row = document.createElement('div');
+    row.className = 'tag';
+
+    var cmd = document.createElement('div');
+    cmd.className = 'cmd';
+    cmd.textContent = t.cmd;
+
+    var meta = document.createElement('div');
+    meta.className = 'meta';
+    var nm = document.createElement('div');
+    nm.className = 'nm';
+    nm.textContent = t.name;
+    var uid = document.createElement('div');
+    uid.className = 'uid';
+    uid.textContent = t.uid + '  (' + t.len + 'B)';
+    meta.appendChild(nm); meta.appendChild(uid);
+
+    var btns = document.createElement('div');
+    btns.style.cssText = 'display:flex;gap:6px;flex:0 0 auto';
+    var eb = document.createElement('button');
+    eb.className = 'btn sm'; eb.textContent = 'Edit';
+    eb.onclick = function(){ openEditor(t.i); };
+    var db = document.createElement('button');
+    db.className = 'btn sm danger'; db.textContent = 'Delete';
+    db.onclick = function(){ delTag(t.i, t.name); };
+    btns.appendChild(eb); btns.appendChild(db);
+
+    row.appendChild(cmd); row.appendChild(meta); row.appendChild(btns);
+    box.appendChild(row);
+  });
+}
+function loadTags(){
+  return getJSON('/api/tags').then(function(j){
+    tags = j.tags || [];
+    if(j.max) maxTags = j.max;
+    if(j.nextCmd !== undefined) nextCmd = j.nextCmd;
+    renderTags();
+  });
+}
+function openEditor(i){
+  editing = i;
+  var t = (i >= 0 && tags[i]) ? tags[i] : {name:'', cmd:(nextCmd || ''), uid:''};
+  $('edTitle').textContent = (i >= 0 ? 'Edit: ' + t.name : 'New tag');
+  $('edName').value = t.name || '';
+  $('edCmd').value = t.cmd || '';
+  $('edUid').value = t.uid || '';
+  $('edErr').textContent = ''; $('learnHint').textContent = '';
+  $('editor').hidden = false;
+  $('editor').scrollIntoView({behavior:'smooth', block:'center'});
+}
+function closeEditor(){ $('editor').hidden = true; editing = -1; }
+function saveTag(){
+  var p = {name:$('edName').value, cmd:$('edCmd').value, uid:$('edUid').value};
+  if(editing >= 0) p.idx = editing;
+  $('edErr').textContent = '';
+  post('/api/tag', p).then(function(){
+    closeEditor();
+    post('/api/learn', {on:0}).catch(function(){});
+    loadTags();
+  }).catch(function(e){ $('edErr').textContent = e.message; });
+}
+function delTag(i, name){
+  if(!confirm('Delete "' + name + '"?')) return;
+  post('/api/tag/delete', {idx:i}).then(loadTags).catch(function(e){ alert(e.message); });
+}
+function learn(){
+  $('learnHint').textContent = 'Now place the tag on the reader...';
+  post('/api/learn', {on:1}).catch(function(e){ $('learnHint').textContent = e.message; });
+}
+
+/* ---------- events + status ---------- */
+function renderEvents(ev){
+  if(!ev || !ev.length) return;
+  var box = $('evList');
+  if(box.firstChild && box.firstChild.className === 'hint') box.innerHTML = '';
+  ev.forEach(function(e){
+    if(e.id > lastEv) lastEv = e.id;
+    var d = document.createElement('div');
+    var t = document.createElement('span');
+    t.className = 't'; t.textContent = '[' + fmtTime(e.ms) + '] ';
+    var raw = document.createElement('span');
+    raw.textContent = e.raw;
+    if(e.raw === '*Z#') raw.className = 'z';
+    else if(e.raw === '*X#') raw.className = 'x';
+    var lab = document.createElement('span');
+    lab.className = 't'; lab.textContent = '  ' + e.label;
+    d.appendChild(t); d.appendChild(raw); d.appendChild(lab);
+    box.appendChild(d);
+  });
+  while(box.childNodes.length > 80) box.removeChild(box.firstChild);
+  box.scrollTop = box.scrollHeight;
+}
+function renderStatus(s){
+  online(true, 'connected');
+  $('stPn532').textContent = s.pn532
+      ? ('OK  (firmware ' + s.pn532fw + ')')
+      : 'NOT FOUND - check wiring / SEL0=ON, SEL1=OFF';
+  $('stPresent').textContent = s.present ? ('Yes  ' + (s.lastRaw || '')) : 'No';
+  $('stLast').textContent = (s.lastRaw || '-') + (s.lastName ? '  ' + s.lastName : '');
+  $('stAp').textContent = s.apSsid + '  ' + s.apIp;
+  $('stUp').textContent = s.uptime + 's  (' + fmtTime(s.uptime * 1000) + ')';
+  $('stHeap').textContent = Math.round(s.heap / 1024) + ' KB';
+  var d = $('liveDot'), tx = $('liveTxt');
+  if(s.present){
+    d.className = 'dot on';
+    tx.textContent = 'TAG PRESENT: ' + (s.lastRaw || '') +
+                     (s.lastName ? ('  ->  ' + s.lastName) : '');
+  } else {
+    d.className = 'dot';
+    tx.textContent = 'No tag. Place one on the reader.';
+  }
+  if(s.learn && s.learnUid){
+    $('edUid').value = s.learnUid;
+    $('learnHint').textContent = 'UID captured: ' + s.learnUid;
+    post('/api/learn', {on:0}).catch(function(){});
+  }
+  $('foot').textContent = 'http://' + location.host;
+}
+function tick(){
+  if(busy) return;
+  busy = true;
+  getJSON('/api/status').then(function(s){
+    renderStatus(s);
+    return getJSON('/api/events?since=' + lastEv);
+  }).then(function(j){
+    renderEvents(j.ev);
+    if(!setLoaded){ setLoaded = true; loadSettings(); }
+    busy = false;
+  }).catch(function(e){
+    online(false, e.message);
+    busy = false;
+  });
+}
+
+/* ---------- settings ---------- */
+function loadSettings(){
+  getJSON('/api/settings').then(function(s){
+    $('apSsid').value = s.apSsid || '';
+    $('apIp').value = s.apIp || '';
+    $('debounce').value = s.debounce;
+    $('timeout').value = s.timeout;
+    $('confirm').value = s.confirm;
+    $('baud').value = s.baud;
+  }).catch(function(){});
+}
+function saveSettings(){
+  var p = {
+    apSsid:$('apSsid').value, apIp:$('apIp').value, apPass:$('apPass').value,
+    apOpen:$('apOpen').checked ? 1 : 0,
+    debounce:$('debounce').value, timeout:$('timeout').value,
+    confirm:$('confirm').value, baud:$('baud').value
+  };
+  $('setMsg').textContent = 'saving...';
+  post('/api/settings', p).then(function(j){
+    $('setMsg').textContent = j.reboot
+      ? 'Saved. Wi-Fi or baud changed - press Reboot to apply.'
+      : 'Saved.';
+    $('apPass').value = '';
+    setLoaded = false;
+  }).catch(function(e){ $('setMsg').textContent = e.message; });
+}
+function doExport(){
+  fetch('/api/export').then(function(r){ return r.text(); }).then(function(t){
+    $('ioText').value = t.trim();
+    $('ioMsg').textContent = 'Export done. Copy it somewhere safe.';
+  }).catch(function(e){ $('ioMsg').textContent = e.message; });
+}
+function doImport(){
+  if(!confirm('Import replaces the whole tag list. Continue?')) return;
+  post('/api/import', {data:$('ioText').value}).then(function(j){
+    $('ioMsg').textContent = 'Import OK: ' + j.n + ' tags.';
+    return loadTags();
+  }).catch(function(e){ $('ioMsg').textContent = e.message; });
+}
+function reboot(){
+  if(!confirm('Reboot the ESP32?')) return;
+  online(false, 'rebooting...');
+  setTimeout(function(){ location.reload(); }, 8000);
+  post('/api/reboot', {}).catch(function(){});
+}
+
+/* ---------- wire up ---------- */
+$('addBtn').onclick = function(){ openEditor(-1); };
+$('saveTagBtn').onclick = saveTag;
+$('cancelTagBtn').onclick = function(){
+  post('/api/learn', {on:0}).catch(function(){});
+  closeEditor();
+};
+$('learnBtn').onclick = learn;
+$('saveSetBtn').onclick = saveSettings;
+$('expBtn').onclick = doExport;
+$('impBtn').onclick = doImport;
+$('rebootBtn').onclick = reboot;
+
+loadTags().catch(function(){});
+tick();
+setInterval(tick, 1500);
+</script>
+</body></html>
+)HTMLEOF";
+// ==== WEBUI:END ====
+
+/* ==========================================================================
+ *  Hardware / pins
+ * ==========================================================================*/
+#define SDA_PIN 21
+#define SCL_PIN 22
+
+// Yahan (irq, reset) aate hain -- (SDA, SCL) NAHI!
+// Agar RSTPD_N wire nahi karna chahte to koi bhi khali GPIO de do (25/26/27...),
+// sirf 21/22 mat do warna library aap ki I2C lines ko touch karegi.
+#define PN532_IRQ   33
+#define PN532_RESET 32
+
+Adafruit_PN532 nfc(PN532_IRQ, PN532_RESET);
+
+/* ==========================================================================
+ *  Data model
+ * ==========================================================================*/
+#define MAX_TAGS   100
+#define NAME_LEN   20   // 19 chars + null
+#define CMD_LEN    9    // 8 chars + null
+#define UID_MAX    10  // ISO14443A UID: 4, 7 ya 10 bytes
+#define EVENTS_MAX 16
+#define POLL_DELAY 10
+
+// Reserved wire codes -- inhe command ke tor par use nahi kar sakte
+#define CMD_UNKNOWN "X"
+#define CMD_REMOVED "Z"
+
+struct RfidTag {
+  char    name[NAME_LEN];
+  char    cmd[CMD_LEN];
+  uint8_t len;
+  uint8_t uid[UID_MAX];
+};
+
+RfidTag tags[MAX_TAGS];
+uint8_t numTags = 0;
+
+// Pehli boot pe (jab NVS khaali ho) yeh table load hoti hai -- uske baad sab
+// kuch web UI se aur NVS se aata hai.
+static const RfidTag DEFAULT_TAGS[] = {
+  {"Tag A",  "A", 4, {0xC3, 0xAD, 0xC4, 0x1C}},
+  {"Tag B",  "B", 4, {0x43, 0x2E, 0x3C, 0x1B}},
+  {"Tag C",  "C", 4, {0x91, 0x3C, 0xCD, 0x6D}},
+  {"Tag D",  "D", 4, {0x81, 0xF3, 0x78, 0x6D}},
+  {"Tag E",  "E", 4, {0x81, 0xD9, 0xFA, 0x6D}},
+  {"Tag F",  "F", 4, {0x99, 0x1A, 0xE1, 0x7A}},
+  {"Card G", "G", 7, {0x04, 0x33, 0x31, 0xFA, 0x84, 0x78, 0x80}},
+};
+static const uint8_t DEFAULT_TAG_COUNT = sizeof(DEFAULT_TAGS) / sizeof(DEFAULT_TAGS[0]);
+
+/* ==========================================================================
+ *  Settings (NVS se load/save hote hain)
+ * ==========================================================================*/
+char     apSsid[33]  = {0};
+String   apIpCfg     = "192.168.4.1";   // AP ka apna IP (private range)
+char     apPass[65]  = {0};
+uint16_t removeDebounce = 300;
+uint16_t confirmReads   = 2;     // 1-5: kitni lagataar reads ke baad tag "present" maana jaye
+uint16_t readTimeoutMs  = 50;
+uint32_t serialBaud     = 9600;
+
+Preferences prefs;
+WebServer   server(80);
+
+/* ==========================================================================
+ *  Runtime state
+ * ==========================================================================*/
+bool          nfcOk      = false;
+char          pn532Fw[16] = "n/a";
+String        apIpStr    = "192.168.4.1";
+unsigned long lastNfcTry = 0;
+
+// tag presence / debounce
+char          lastRaw[16]  = "";
+char          lastName[64] = "";
+bool          tagPresent   = false;
+uint8_t       lastUid[UID_MAX];
+uint8_t       lastUidLen   = 0;
+unsigned long lastSeenTime = 0;
+
+// Stray/phantom read filter: ek hi UID lagataar "confirmReads" baar dikhe, tab hi
+// use "tag present" maana jata hai. Isse ek single glitch read se event nahi banta.
+uint8_t       obsUid[UID_MAX];
+uint8_t       obsLen    = 0;
+uint8_t       obsStreak = 0;
+
+// learn mode (web se UID capture)
+bool          learnMode  = false;
+uint8_t       learnLen   = 0;
+uint8_t       learnUid[UID_MAX];
+unsigned long learnStart = 0;
+
+// events ring buffer
+struct Event {
+  uint32_t id;
+  uint32_t ms;
+  char     raw[16];
+  char     label[64];
+};
+Event    events[EVENTS_MAX];
+uint8_t  evHead   = 0;
+uint8_t  evCount  = 0;
+uint32_t evNextId = 0;
+
+/* ==========================================================================
+ *  Helpers
+ * ==========================================================================*/
+void copyStr(char *dst, size_t dstSize, const char *src) {
+  strncpy(dst, src ? src : "", dstSize - 1);
+  dst[dstSize - 1] = 0;
+}
+
+String jsonEsc(const char *s) {
+  String o;
+  if (!s) return o;
+  for (const char *p = s; *p; p++) {
+    char c = *p;
+    if (c == '"' || c == '\\') { o += '\\'; o += c; }
+    else if ((uint8_t)c < 0x20) { o += ' '; }
+    else { o += c; }
+  }
+  return o;
+}
+
+void uidToHex(const uint8_t *u, uint8_t len, char *out /* >= 32 chars */) {
+  out[0] = 0;
+  for (uint8_t i = 0; i < len; i++) {
+    char b[4];
+    snprintf(b, sizeof(b), "%02X", u[i]);
+    strcat(out, b);
+    if (i + 1 < len) strcat(out, " ");
+  }
+}
+
+// "C3 AD C4 1C", "c3adc41c", "0xC3,0xAD,0xC4,0x1C" -- sab chalega.
+// Return: bytes ki count, ya -1 ghalat hex pe.
+int parseHexUid(const String &in, uint8_t *out, uint8_t maxLen) {
+  uint8_t n = 0;
+  int hi = -1;
+  for (unsigned int i = 0; i < in.length(); i++) {
+    char c = in[i];
+    if (c == ' ' || c == ':' || c == '-' || c == ',' || c == '.' || c == '\t') continue;
+    if (c == '0' && i + 1 < in.length() && (in[i + 1] == 'x' || in[i + 1] == 'X')) {
+      i++; continue;
+    }
+    int v;
+    if (c >= '0' && c <= '9')      v = c - '0';
+    else if (c >= 'a' && c <= 'f') v = c - 'a' + 10;
+    else if (c >= 'A' && c <= 'F') v = c - 'A' + 10;
+    else return -1;
+    if (hi < 0) hi = v;
+    else {
+      if (n >= maxLen) return -1;
+      out[n++] = (uint8_t)((hi << 4) | v);
+      hi = -1;
+    }
+  }
+  if (hi >= 0) return -1;
+  return n;
+}
+
+bool validUidLen(int l) { return l == 4 || l == 7 || l == 10; }
+
+// Kya yeh read bharosay ke qabil hai? Length 4/7/10 ho aur UID all-0x00 / all-0xFF na ho.
+bool plausibleUid(const uint8_t *u, uint8_t len) {
+  if (!validUidLen(len)) return false;
+  bool allZero = true, allFF = true;
+  for (uint8_t i = 0; i < len; i++) {
+    if (u[i] != 0x00) allZero = false;
+    if (u[i] != 0xFF) allFF   = false;
+  }
+  return !allZero && !allFF;
+}
+
+bool parseIp4(const String &in, uint8_t *oct) {
+  uint8_t n = 0;
+  int v = 0, digits = 0;
+  for (unsigned int i = 0; i <= in.length(); i++) {
+    char c = (i < in.length()) ? in[i] : '.';
+    if (c >= '0' && c <= '9') {
+      v = v * 10 + (c - '0');
+      digits++;
+      if (digits > 3 || v > 255) return false;
+    } else if (c == '.') {
+      if (digits == 0) return false;
+      if (n >= 4) return false;
+      oct[n++] = (uint8_t)v;
+      v = 0; digits = 0;
+    } else {
+      return false;
+    }
+  }
+  return n == 4;
+}
+
+// Sirf private ranges chalengi. (Public IP dene ka koi faida nahi --
+// 8.8.8.8 jaisa IP AP ko de dena browser/route ko confuse kar deta hai.)
+bool ipIsPrivate(const uint8_t *o) {
+  if (o[0] == 10) return true;
+  if (o[0] == 192 && o[1] == 168) return true;
+  if (o[0] == 172 && o[1] >= 16 && o[1] <= 31) return true;
+  return false;
+}
+
+bool validName(const String &n, String &err) {
+  if (n.length() < 1 || n.length() > NAME_LEN - 1) {
+    err = "Name must be 1-19 characters"; return false;
+  }
+  for (unsigned int i = 0; i < n.length(); i++) {
+    char c = n[i];
+    if (c == '|' || c == ';' || c == '"' || c == '\\') {
+      err = "Name cannot contain | ; \" or \\"; return false;
+    }
+    if ((uint8_t)c < 0x20) { err = "Name contains a control character"; return false; }
+  }
+  return true;
+}
+
+bool validCmd(const String &c, String &err) {
+  if (c.length() < 1 || c.length() > CMD_LEN - 1) {
+    err = "Command must be 1-8 characters"; return false;
+  }
+  for (unsigned int i = 0; i < c.length(); i++) {
+    char ch = c[i];
+    if (ch < 0x21 || ch > 0x7E || ch == '*' || ch == '#' || ch == '|' || ch == ';') {
+      err = "Command: printable ASCII only ( * # | ; not allowed )"; return false;
+    }
+  }
+  if (c == CMD_UNKNOWN || c == CMD_REMOVED) {
+    err = "X and Z are reserved (unknown tag / tag removed)"; return false;
+  }
+  return true;
+}
+
+/* ==========================================================================
+ *  Tag table  <->  NVS
+ * ==========================================================================*/
+// NVS mein binary blob: text string 4000 bytes pe limit hoti hai, blob ~500 KB tak
+// jata hai -- is liye 100 tags (aur lambe naam) bhi aaram se fit hote hain.
+void saveTags() {
+  prefs.putBytes("tags_v2", tags, (size_t)numTags * sizeof(RfidTag));
+  prefs.putUChar("count", numTags);
+}
+
+// purana (v1) text format: "name|cmd|uid;name|cmd|uid;..."
+// Wapas compatible rakhne ke liye: agar blob khaali hai magar purani string mojood
+// hai to usay parh kar migrate kar dete hain (ek dafa), phir naye format mein save.
+bool loadTagsLegacy() {
+  if (!prefs.isKey("tags")) return false;
+  String data = prefs.getString("tags", "");
+  if (data.length() == 0) return false;
+  numTags = 0;
+  unsigned int start = 0;
+  while (start <= data.length() && numTags < MAX_TAGS) {
+    int end = data.indexOf(';', start);
+    String rec = (end < 0) ? data.substring(start) : data.substring(start, end);
+    start = (end < 0) ? data.length() + 1 : (unsigned int)end + 1;
+    rec.trim();
+    if (rec.length() == 0) continue;
+    int p1 = rec.indexOf('|');
+    int p2 = (p1 >= 0) ? rec.indexOf('|', p1 + 1) : -1;
+    if (p1 < 0 || p2 < 0) continue;
+    String nm = rec.substring(0, p1);      nm.trim();
+    String cm = rec.substring(p1 + 1, p2); cm.trim();
+    String uu = rec.substring(p2 + 1);     uu.trim();
+    uint8_t u[UID_MAX];
+    int ul = parseHexUid(uu, u, UID_MAX);
+    if (!validUidLen(ul)) continue;
+    copyStr(tags[numTags].name, NAME_LEN, nm.c_str());
+    copyStr(tags[numTags].cmd,  CMD_LEN,  cm.c_str());
+    tags[numTags].len = (uint8_t)ul;
+    memcpy(tags[numTags].uid, u, ul);
+    numTags++;
+  }
+  prefs.remove("tags");
+  saveTags();
+  return numTags > 0;
+}
+
+void loadTags() {
+  // 1) naya blob format
+  if (prefs.isKey("tags_v2")) {
+    numTags = prefs.getUChar("count", 0);
+    if (numTags > MAX_TAGS) numTags = MAX_TAGS;
+    if (numTags > 0) {
+      size_t want = (size_t)numTags * sizeof(RfidTag);
+      size_t got  = prefs.getBytesLength("tags_v2");
+      size_t take = (got < want) ? got : want;
+      prefs.getBytes("tags_v2", tags, take);
+      numTags = (uint8_t)(take / sizeof(RfidTag));
+    }
+    return;
+  }
+  // 2) purana text format -> migrate
+  if (loadTagsLegacy()) return;
+  // 3) pehli boot -> defaults
+  numTags = (DEFAULT_TAG_COUNT > MAX_TAGS) ? MAX_TAGS : DEFAULT_TAG_COUNT;
+  memcpy(tags, DEFAULT_TAGS, sizeof(RfidTag) * numTags);
+  saveTags();
+}
+
+/* ==========================================================================
+ *  Event ring buffer + serial output
+ * ==========================================================================*/
+void pushEvent(const char *raw, const char *label) {
+  evNextId++;
+  Event &e = events[evHead];
+  e.id = evNextId;
+  e.ms = millis();
+  copyStr(e.raw, sizeof(e.raw), raw);
+  copyStr(e.label, sizeof(e.label), label);
+  evHead = (evHead + 1) % EVENTS_MAX;
+  if (evCount < EVENTS_MAX) evCount++;
+}
+
+// Serial pe wohi purana protocol, aur web ke liye event log
+void emitEvent(const char *raw, const char *label) {
+  Serial.println(raw);
+  pushEvent(raw, label);
+  copyStr(lastRaw, sizeof(lastRaw), raw);
+  copyStr(lastName, sizeof(lastName), label);
+}
+
+// UID se tag table ka index, warna -1
+int identifyTag(const uint8_t *uid, uint8_t len) {
+  for (uint8_t i = 0; i < numTags; i++) {
+    if (len == tags[i].len && memcmp(uid, tags[i].uid, len) == 0) return i;
+  }
+  return -1;
+}
+
+/* ==========================================================================
+ *  PN532
+ * ==========================================================================*/
+bool initNfc() {
+  nfc.begin();
+  uint32_t v = nfc.getFirmwareVersion();
+  if (!v) {
+    nfcOk = false;
+    copyStr(pn532Fw, sizeof(pn532Fw), "n/a");
+    return false;
+  }
+  snprintf(pn532Fw, sizeof(pn532Fw), "%u.%u",
+           (unsigned)((v >> 16) & 0xFF), (unsigned)((v >> 8) & 0xFF));
+  nfc.SAMConfig();
+  nfcOk = true;
+  return true;
+}
+
+void pollTag() {
+  if (!nfcOk) {                        // har 5 sec dobara koshish (wiring theek karne ke baad)
+    if (millis() - lastNfcTry > 5000) {
+      lastNfcTry = millis();
+      if (initNfc()) Serial.println("PN532 ready!");
+    }
+    return;
+  }
+
+  // Bada scratch buffer: agar I2C pe noise ho aur library ke andar ka NFCID-length
+  // byte garbage nikle, to woh is buffer se bahar nahi likh sakti. 7-byte buffer dene
+  // se stack corrupt ho sakta hai -- hum sirf valid lengths (4/7/10) use karte hain.
+  static uint8_t uidRaw[256];
+  uint8_t uidLength = 0;
+
+  // timeout zaroori hai: library ka default 0 = hamesha block
+  bool success = nfc.readPassiveTargetID(PN532_MIFARE_ISO14443A, uidRaw, &uidLength, readTimeoutMs);
+  bool valid   = success && plausibleUid(uidRaw, uidLength);
+
+  if (valid) {
+    // Stray/phantom filter: yeh UID lagataar kitni baar dikha?
+    if (obsLen == uidLength && memcmp(obsUid, uidRaw, uidLength) == 0) {
+      if (obsStreak < 255) obsStreak++;
+    } else {
+      memcpy(obsUid, uidRaw, uidLength);
+      obsLen    = uidLength;
+      obsStreak = 1;                   // naya candidate -- abhi confirm hona baqi hai
+    }
+
+    if (obsStreak >= confirmReads) {   // confirmed -> ise "present" maano
+      lastSeenTime = millis();
+
+      if (learnMode) {                 // web se UID capture (sirf confirmed reads)
+        learnLen = uidLength;
+        memcpy(learnUid, uidRaw, uidLength);
+      }
+
+      int  idx = identifyTag(uidRaw, uidLength);
+      char raw[16];
+      char label[64];
+      if (idx >= 0) {
+        snprintf(raw, sizeof(raw), "*%s#", tags[idx].cmd);
+        copyStr(label, sizeof(label), tags[idx].name);
+      } else {
+        char hex[40];
+        snprintf(raw, sizeof(raw), "*%s#", CMD_UNKNOWN);
+        uidToHex(uidRaw, uidLength, hex);
+        snprintf(label, sizeof(label), "(unknown %s)", hex);   // UID bhi dikhado
+      }
+
+      // Naya event tabhi jab:
+      //  (a) pehle koi tag nahi tha (tagPresent == false), YA
+      //  (b) UID badal gaya (doosra tag), YA
+      //  (c) wohi UID hai magar frame badal gaya -- e.g. web se is tag ka command
+      //      badla gaya / tag ab table mein mil gaya ("learn from tap" ke baad)
+      bool newTag = !tagPresent || uidLength != lastUidLen ||
+                    memcmp(uidRaw, lastUid, uidLength) != 0;
+      if (newTag || strcmp(raw, lastRaw) != 0) emitEvent(raw, label);
+
+      memcpy(lastUid, uidRaw, uidLength);
+      lastUidLen = uidLength;
+      tagPresent = true;
+    }
+
+  } else {
+    // Koi valid target nahi (ya frame garbage tha). Idle mein candidate reset karo,
+    // taake agli baar phir se confirm karna pare.
+    if (!tagPresent) { obsStreak = 0; obsLen = 0; }
+
+    if (tagPresent && (millis() - lastSeenTime >= removeDebounce)) {
+      tagPresent = false;
+      lastUidLen = 0;
+      obsStreak  = 0;
+      obsLen     = 0;
+      emitEvent("*" CMD_REMOVED "#", "(no tag)");
+    }
+  }
+}
+
+/* ==========================================================================
+ *  WiFi  (sirf AP mode -- reader khud ka hotspot banata hai)
+ * ==========================================================================*/
+void applyWifi() {
+  WiFi.persistent(false);
+  WiFi.setSleep(false);
+  WiFi.mode(WIFI_AP);                    // sirf AP -- home WiFi (STA) nahi hai
+
+  // AP ka IP (private range) -- softAP() se PEHLE set karna zaroori hai
+  uint8_t o[4];
+  if (parseIp4(apIpCfg, o) && ipIsPrivate(o)) {
+    IPAddress ip(o[0], o[1], o[2], o[3]);
+    IPAddress gw(o[0], o[1], o[2], 1);
+    WiFi.softAPConfig(ip, gw, IPAddress(255, 255, 255, 0));
+  }
+  if (strlen(apPass) >= 8) WiFi.softAP(apSsid, apPass);
+  else                     WiFi.softAP(apSsid);          // open AP
+  apIpStr = WiFi.softAPIP().toString();
+}
+
+/* ==========================================================================
+ *  Web helpers
+ * ==========================================================================*/
+void sendOk() {
+  server.send(200, "application/json", "{\"ok\":true}");
+}
+
+void sendErr(int code, const String &msg) {
+  String j = "{\"ok\":false,\"err\":\"";
+  j += jsonEsc(msg.c_str());
+  j += "\"}";
+  server.send(code, "application/json", j);
+}
+
+/* ==========================================================================
+ *  Web handlers
+ * ==========================================================================*/
+void handleRoot() {
+  server.send_P(200, "text/html", INDEX_HTML);
+}
+
+void handleApiStatus() {
+  String j = "{\"ok\":true";
+  j += ",\"pn532\":";      j += (nfcOk ? "true" : "false");
+  j += ",\"pn532fw\":\"";  j += jsonEsc(pn532Fw); j += "\"";
+  j += ",\"apSsid\":\"";   j += jsonEsc(apSsid); j += "\"";
+  j += ",\"apIp\":\"";     j += jsonEsc(apIpStr.c_str()); j += "\"";
+  j += ",\"apIpCfg\":\"";  j += jsonEsc(apIpCfg.c_str()); j += "\"";
+  j += ",\"uptime\":";     j += String(millis() / 1000);
+  j += ",\"heap\":";       j += String(ESP.getFreeHeap());
+  j += ",\"numTags\":";    j += String(numTags);
+  j += ",\"confirm\":";    j += String(confirmReads);
+  j += ",\"maxTags\":";    j += String(MAX_TAGS);
+  j += ",\"learn\":";      j += (learnMode ? "true" : "false");
+  j += ",\"learnUid\":\"";
+  if (learnMode && learnLen) {
+    char hex[40];
+    uidToHex(learnUid, learnLen, hex);
+    j += hex;
+  }
+  j += "\"";
+  j += ",\"present\":";    j += (tagPresent ? "true" : "false");
+  j += ",\"lastRaw\":\"";  j += jsonEsc(lastRaw); j += "\"";
+  j += ",\"lastName\":\""; j += jsonEsc(lastName); j += "\"";
+  j += "}";
+  server.send(200, "application/json", j);
+}
+
+void handleApiEvents() {
+  uint32_t since = (uint32_t)server.arg("since").toInt();
+  String j = "{\"ok\":true,\"last\":";
+  j += String(evNextId);
+  j += ",\"ev\":[";
+  uint8_t start = (evCount == EVENTS_MAX) ? evHead : 0;
+  bool first = true;
+  for (uint8_t k = 0; k < evCount; k++) {
+    Event &e = events[(start + k) % EVENTS_MAX];
+    if (e.id <= since) continue;
+    if (!first) j += ',';
+    first = false;
+    j += "{\"id\":";
+    j += String(e.id);
+    j += ",\"ms\":";
+    j += String(e.ms);
+    j += ",\"raw\":\"";
+    j += jsonEsc(e.raw);
+    j += "\",\"label\":\"";
+    j += jsonEsc(e.label);
+    j += "\"}";
+  }
+  j += "]}";
+  server.send(200, "application/json", j);
+}
+
+// Agla free single-letter command (A..W; X/Z reserved). UI "Add tag" isse
+// default command bhar deta hai. Koi free na ho to khaali string.
+String nextFreeCmd() {
+  for (char c = 'A'; c <= 'W'; c++) {
+    char probe[2] = {c, 0};
+    bool used = false;
+    for (uint8_t i = 0; i < numTags; i++) {
+      if (strcmp(tags[i].cmd, probe) == 0) { used = true; break; }
+    }
+    if (!used) return String(probe);
+  }
+  return String("");
+}
+
+void handleApiTags() {
+  String j = "{\"ok\":true,\"max\":";
+  j += String(MAX_TAGS);
+  j += ",\"tags\":[";
+  char hex[40];
+  for (uint8_t i = 0; i < numTags; i++) {
+    if (i) j += ',';
+    uidToHex(tags[i].uid, tags[i].len, hex);
+    j += "{\"i\":";
+    j += String(i);
+    j += ",\"name\":\"";
+    j += jsonEsc(tags[i].name);
+    j += "\",\"cmd\":\"";
+    j += jsonEsc(tags[i].cmd);
+    j += "\",\"uid\":\"";
+    j += hex;
+    j += "\",\"len\":";
+    j += String(tags[i].len);
+    j += "}";
+  }
+  j += "],\"nextCmd\":\"";
+  j += nextFreeCmd();
+  j += "\"}";
+  server.send(200, "application/json", j);
+}
+
+void handleApiSaveTag() {
+  if (!server.hasArg("name") || !server.hasArg("cmd") || !server.hasArg("uid")) {
+    sendErr(400, "name, cmd and uid are all required"); return;
+  }
+  int idx = server.hasArg("idx") ? server.arg("idx").toInt() : -1;
+
+  String nm = server.arg("name"); nm.trim();
+  String cm = server.arg("cmd");  cm.trim();
+  String uu = server.arg("uid");  uu.trim();
+
+  if (idx >= (int)numTags)            { sendErr(400, "Invalid index"); return; }
+  if (idx < 0 && numTags >= MAX_TAGS) { sendErr(400, String("Tag table is full (max ") + MAX_TAGS + ")"); return; }
+
+  String err;
+  if (!validName(nm, err)) { sendErr(400, err); return; }
+  if (!validCmd(cm, err))  { sendErr(400, err); return; }
+
+  uint8_t u[UID_MAX];
+  int ul = parseHexUid(uu, u, UID_MAX);
+  if (ul < 0) { sendErr(400, "UID contains a non-hex character"); return; }
+  if (!validUidLen(ul)) {
+    String m = "UID must be 4, 7 or 10 bytes (got: ";
+    m += ul;
+    m += ")";
+    sendErr(400, m);
+    return;
+  }
+
+  // duplicate UID check
+  for (uint8_t i = 0; i < numTags; i++) {
+    if ((int)i == idx) continue;
+    if (tags[i].len == (uint8_t)ul && memcmp(tags[i].uid, u, ul) == 0) {
+      String m = "This UID already belongs to \"";
+      m += tags[i].name;
+      m += "\"";
+      sendErr(400, m);
+      return;
+    }
+  }
+
+  if (idx < 0) {                       // naya tag (end mein add)
+    idx = numTags;
+    numTags++;
+  }
+  copyStr(tags[idx].name, NAME_LEN, nm.c_str());
+  copyStr(tags[idx].cmd,  CMD_LEN,  cm.c_str());
+  tags[idx].len = (uint8_t)ul;
+  memcpy(tags[idx].uid, u, ul);
+
+  saveTags();
+  sendOk();
+}
+
+void handleApiDeleteTag() {
+  int idx = server.hasArg("idx") ? server.arg("idx").toInt() : -1;
+  if (idx < 0 || idx >= (int)numTags) { sendErr(400, "Invalid index"); return; }
+  for (uint8_t i = idx; i + 1 < numTags; i++) tags[i] = tags[i + 1];
+  numTags--;
+  saveTags();
+  sendOk();
+}
+
+void handleApiLearn() {
+  if (server.arg("on") == "1") {
+    learnMode = true; learnLen = 0; learnStart = millis();
+  } else {
+    learnMode = false; learnLen = 0;
+  }
+  sendOk();
+}
+
+void handleApiGetSettings() {
+  String j = "{\"ok\":true";
+  j += ",\"apSsid\":\""; j += jsonEsc(apSsid);  j += "\"";
+  j += ",\"apIp\":\"";   j += jsonEsc(apIpCfg.c_str()); j += "\"";
+  j += ",\"debounce\":"; j += String(removeDebounce);
+  j += ",\"confirm\":";  j += String(confirmReads);
+  j += ",\"timeout\":";  j += String(readTimeoutMs);
+  j += ",\"baud\":";     j += String(serialBaud);
+  j += "}";
+  server.send(200, "application/json", j);
+}
+
+void handleApiSettings() {
+  bool rebootNeeded = false;
+
+  if (server.hasArg("apIp")) {
+    String ip = server.arg("apIp"); ip.trim();
+    uint8_t o[4];
+    if (!parseIp4(ip, o) || !ipIsPrivate(o)) {
+      sendErr(400, "AP IP must be a private address (192.168.x.x, 10.x.x.x, 172.16-31.x.x)");
+      return;
+    }
+    if (ip != apIpCfg) rebootNeeded = true;
+    apIpCfg = ip;
+    prefs.putString("apIp", apIpCfg);
+  }
+  if (server.hasArg("apSsid")) {
+    String s = server.arg("apSsid"); s.trim();
+    if (s.length() == 0) s = "RFID-Config";
+    if (s != String(apSsid)) rebootNeeded = true;
+    copyStr(apSsid, sizeof(apSsid), s.c_str());
+    prefs.putString("apSsid", s);
+  }
+  if (server.hasArg("apOpen") && server.arg("apOpen") == "1") {
+    apPass[0] = 0;
+    prefs.putString("apPass", "");
+    rebootNeeded = true;
+  } else if (server.hasArg("apPass") && server.arg("apPass").length() > 0) {
+    String p = server.arg("apPass");
+    if (p.length() < 8) { sendErr(400, "AP password must be at least 8 characters"); return; }
+    copyStr(apPass, sizeof(apPass), p.c_str());
+    prefs.putString("apPass", p);
+    rebootNeeded = true;
+  }
+
+  if (server.hasArg("debounce")) {
+    long v = server.arg("debounce").toInt();
+    if (v < 50)   v = 50;
+    if (v > 5000) v = 5000;
+    removeDebounce = (uint16_t)v;
+    prefs.putUShort("debounce", removeDebounce);
+  }
+  if (server.hasArg("confirm")) {
+    long v = server.arg("confirm").toInt();
+    if (v < 1) v = 1;                       // 1 = purana behaviour (har read pe event)
+    if (v > 5) v = 5;                       // 5 = bohat strict (stray reads ignore)
+    confirmReads = (uint16_t)v;
+    prefs.putUShort("confirm", confirmReads);
+  }
+  if (server.hasArg("timeout")) {
+    long v = server.arg("timeout").toInt();
+    if (v < 20)   v = 20;
+    if (v > 1000) v = 1000;
+    readTimeoutMs = (uint16_t)v;
+    prefs.putUShort("timeout", readTimeoutMs);
+  }
+  if (server.hasArg("baud")) {
+    long v = server.arg("baud").toInt();
+    if (v < 1200 || v > 2000000) { sendErr(400, "Baud must be between 1200 and 2000000"); return; }
+    if ((uint32_t)v != serialBaud) rebootNeeded = true;
+    serialBaud = (uint32_t)v;
+    prefs.putUInt("baud", serialBaud);
+  }
+
+  String j = "{\"ok\":true,\"reboot\":";
+  j += (rebootNeeded ? "true" : "false");
+  j += "}";
+  server.send(200, "application/json", j);
+}
+
+void handleApiExport() {
+  String txt;
+  char hex[40];
+  for (uint8_t i = 0; i < numTags; i++) {
+    uidToHex(tags[i].uid, tags[i].len, hex);
+    txt += tags[i].name;
+    txt += '|';
+    txt += tags[i].cmd;
+    txt += '|';
+    txt += hex;
+    txt += '\n';
+  }
+  server.send(200, "text/plain", txt);
+}
+
+void handleApiImport() {
+  if (!server.hasArg("data")) { sendErr(400, "data is empty"); return; }
+
+  String data = server.arg("data");
+  RfidTag tmp[MAX_TAGS];
+  uint8_t n = 0;
+  unsigned int start = 0;
+
+  while (start <= data.length()) {
+    int e1 = data.indexOf(';', start);
+    int e2 = data.indexOf('\n', start);
+    int end = -1;
+    if      (e1 >= 0 && e2 >= 0) end = (e1 < e2) ? e1 : e2;
+    else if (e1 >= 0)            end = e1;
+    else if (e2 >= 0)            end = e2;
+
+    String rec = (end < 0) ? data.substring(start) : data.substring(start, end);
+    start = (end < 0) ? data.length() + 1 : (unsigned int)end + 1;
+    rec.trim();
+    if (rec.length() == 0) continue;
+
+    if (n >= MAX_TAGS) { sendErr(400, String("Too many tags (max ") + MAX_TAGS + ")"); return; }
+
+    int p1 = rec.indexOf('|');
+    int p2 = (p1 >= 0) ? rec.indexOf('|', p1 + 1) : -1;
+    if (p1 < 0 || p2 < 0) {
+      String m = "Malformed line: ";
+      m += rec;
+      sendErr(400, m);
+      return;
+    }
+
+    String nm = rec.substring(0, p1);      nm.trim();
+    String cm = rec.substring(p1 + 1, p2); cm.trim();
+    String uu = rec.substring(p2 + 1);     uu.trim();
+
+    String err;
+    if (!validName(nm, err)) { sendErr(400, nm + " -> " + err); return; }
+    if (!validCmd(cm, err))  { sendErr(400, cm + " -> " + err); return; }
+
+    uint8_t u[UID_MAX];
+    int ul = parseHexUid(uu, u, UID_MAX);
+    if (!validUidLen(ul)) {
+      String m = rec;
+      m += " -> UID must be 4, 7 or 10 bytes";
+      sendErr(400, m);
+      return;
+    }
+
+    for (uint8_t k = 0; k < n; k++) {           // duplicate check
+      if (tmp[k].len == (uint8_t)ul && memcmp(tmp[k].uid, u, ul) == 0) {
+        String m = rec;
+        m += " -> duplicate UID";
+        sendErr(400, m);
+        return;
+      }
+    }
+    copyStr(tmp[n].name, NAME_LEN, nm.c_str());
+    copyStr(tmp[n].cmd,  CMD_LEN,  cm.c_str());
+    tmp[n].len = (uint8_t)ul;
+    memcpy(tmp[n].uid, u, ul);
+    n++;
+  }
+
+  if (n == 0) { sendErr(400, "No tags found in the text"); return; }
+
+  memcpy(tags, tmp, sizeof(RfidTag) * n);
+  numTags = n;
+  saveTags();
+
+  String j = "{\"ok\":true,\"n\":";
+  j += String(n);
+  j += "}";
+  server.send(200, "application/json", j);
+}
+
+void handleApiReboot() {
+  sendOk();
+  delay(200);
+  ESP.restart();
+}
+
+void handleNotFound() {
+  if (server.uri().startsWith("/api/")) {
+    server.send(404, "application/json", "{\"ok\":false,\"err\":\"unknown endpoint\"}");
+    return;
+  }
+  // Captive portal friendly: koi bhi random URL -> config page
+  server.sendHeader("Location", "/", true);
+  server.send(302, "text/plain", "");
+}
+
+/* ==========================================================================
+ *  Setup / Loop
+ * ==========================================================================*/
+void loadSettings() {
+  prefs.begin("rfidcfg", false);
+
+  copyStr(apSsid,  sizeof(apSsid),  prefs.getString("apSsid", "RFID-Config").c_str());
+  if (prefs.isKey("apPass")) copyStr(apPass, sizeof(apPass), prefs.getString("apPass", "").c_str());
+  else                       copyStr(apPass, sizeof(apPass), "rfid1234");   // default AP password
+  apIpCfg = prefs.getString("apIp", "192.168.4.1");
+
+  removeDebounce = prefs.getUShort("debounce", 300);
+  confirmReads   = prefs.getUShort("confirm", 2);
+  readTimeoutMs  = prefs.getUShort("timeout", 50);
+  serialBaud     = prefs.getUInt("baud", 9600);
+}
+
+void setupWeb() {
+  server.on("/",               HTTP_GET,  handleRoot);
+  server.on("/api/status",     HTTP_GET,  handleApiStatus);
+  server.on("/api/events",     HTTP_GET,  handleApiEvents);
+  server.on("/api/tags",       HTTP_GET,  handleApiTags);
+  server.on("/api/tag",        HTTP_POST, handleApiSaveTag);
+  server.on("/api/tag/delete", HTTP_POST, handleApiDeleteTag);
+  server.on("/api/learn",      HTTP_POST, handleApiLearn);
+  server.on("/api/settings",   HTTP_GET,  handleApiGetSettings);
+  server.on("/api/settings",   HTTP_POST, handleApiSettings);
+  server.on("/api/export",     HTTP_GET,  handleApiExport);
+  server.on("/api/import",     HTTP_POST, handleApiImport);
+  server.on("/api/reboot",     HTTP_POST, handleApiReboot);
+  server.onNotFound(handleNotFound);
+
+  // Android/iOS ka captive-portal probe bhi "/" pe chala jata hai, is liye phone
+  // khud "Sign in to network" dikha kar config page khol deta hai.
+  server.begin();
+}
+
+void setup() {
+  loadSettings();                 // pehle settings, taake Serial sahi baud pe khule
+  Serial.begin(serialBaud);
+  delay(120);
+  Serial.println();
+  Serial.println("=== PN532 RFID reader (AP-only) ===");
+
+  Wire.begin(SDA_PIN, SCL_PIN);
+  loadTags();
+
+  if (initNfc()) Serial.println("PN532 ready!");
+  else           Serial.println("PN532 not found! (web UI phir bhi chalega -- status dekho)");
+
+  applyWifi();
+
+  Serial.print("Setup AP: "); Serial.print(apSsid);
+  Serial.print("   ->  http://"); Serial.println(apIpStr);
+
+  setupWeb();
+  Serial.print("Tags loaded: "); Serial.print(numTags); Serial.print("/"); Serial.println(MAX_TAGS);
+  Serial.println("Waiting for tag...");
+}
+
+void loop() {
+  server.handleClient();
+
+  // learn mode 60 sec baad khud band ho jata hai (bhool jane se bachne ke liye)
+  if (learnMode && millis() - learnStart > 60000) { learnMode = false; learnLen = 0; }
+
+  pollTag();
+  delay(POLL_DELAY);
+}
