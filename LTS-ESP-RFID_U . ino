@@ -1,0 +1,606 @@
+#include <Wire.h>
+#include <Adafruit_PN532.h>
+#include <Preferences.h>   // Flash storage (NVS)
+#include <WiFi.h>
+#include <WebServer.h>     // ESP32 Arduino core mein built-in hai
+
+#define SDA_PIN 21
+#define SCL_PIN 22
+#define MAX_TAGS 100        // jitne marzi tags (NVS mein aaram se fit ho jate hain)
+
+// ====================== WiFi Access Point settings =========================
+// Phone/laptop se isi naam ka WiFi connect karna hoga.
+const char *AP_SSID     = "LTS-ESP32-RFID";
+const char *AP_PASSWORD = "lts12345";   // kam se kam 8 characters zaroori hain
+
+// ESP32 ka apna IP address yahan se badal sakte hain (default: 192.168.4.1)
+IPAddress AP_LOCAL_IP(8, 8, 8, 8);
+IPAddress AP_GATEWAY(8, 8, 8, 8);   // aam tor par IP jaisa hi rakhein
+IPAddress AP_SUBNET(255, 255, 255, 0);
+
+WebServer server(80);
+
+Adafruit_PN532 nfc(SDA_PIN, SCL_PIN);
+Preferences prefs;
+
+// ====================== Tag storage (RAM + Flash) ===========================
+struct StoredTag {
+  char command;
+  uint8_t len;      // 4 (keyfobs) ya 7 (Ultralight/NTAG cards)
+  uint8_t uid[7];
+};
+
+StoredTag tags[MAX_TAGS];
+uint8_t tagCount = 0;
+
+// ====================== "Add tag" mode (Serial + Web dono se) ===============
+enum Mode { MODE_NORMAL, MODE_WAIT_ADD };
+Mode currentMode = MODE_NORMAL;
+char pendingLetter = 0;
+unsigned long addModeStartTime = 0;
+#define ADD_MODE_TIMEOUT 30000UL   // 30 sec ke andar scan na ho to auto-cancel
+
+bool lastAddSuccess = false;
+char lastAddLetter  = 0;
+String lastAddUidStr = "";
+
+// ====================== Serial command buffer ===============================
+String inputBuffer = "";
+
+// ====================== Normal scan state ====================================
+char lastPrinted = 'X';
+bool tagPresent = false;
+unsigned long lastSeenTime = 0;
+
+unsigned long removeDebounce = 300;   // ab #define nahi - runtime variable hai, web page se badal sakte hain
+#define READ_TIMEOUT 50
+
+// =============================================================================
+// FLASH STORAGE
+// =============================================================================
+void saveTagsToFlash() {
+  prefs.begin("rfid", false);
+  prefs.putBool("init", true);
+  prefs.putUChar("count", tagCount);
+  prefs.putBytes("tags", tags, tagCount * sizeof(StoredTag));
+  prefs.end();
+}
+
+void setDefaultTags() {
+  tagCount = 0;
+  uint8_t uidA[] = {0xC3, 0xAD, 0xC4, 0x1C};
+  uint8_t uidB[] = {0x43, 0x2E, 0x3C, 0x1B};
+  uint8_t uidC[] = {0x91, 0x3C, 0xCD, 0x6D};
+  uint8_t uidD[] = {0x81, 0xF3, 0x78, 0x6D};
+  uint8_t uidE[] = {0x81, 0xD9, 0xFA, 0x6D};
+  uint8_t uidF[] = {0x99, 0x1A, 0xE1, 0x7A};
+  uint8_t uidG[] = {0x04, 0x33, 0x31, 0xFA, 0x84, 0x78, 0x80};
+
+  addOrUpdateTag('A', 4, uidA);
+  addOrUpdateTag('B', 4, uidB);
+  addOrUpdateTag('C', 4, uidC);
+  addOrUpdateTag('D', 4, uidD);
+  addOrUpdateTag('E', 4, uidE);
+  addOrUpdateTag('F', 4, uidF);
+  addOrUpdateTag('G', 7, uidG);
+}
+
+void loadTagsFromFlash() {
+  prefs.begin("rfid", true);
+  bool initialized = prefs.getBool("init", false);
+  tagCount = prefs.getUChar("count", 0);
+  if (tagCount > MAX_TAGS) tagCount = MAX_TAGS;
+  if (tagCount > 0) {
+    prefs.getBytes("tags", tags, tagCount * sizeof(StoredTag));
+  }
+  prefs.end();
+
+  if (!initialized) {
+    setDefaultTags();
+    saveTagsToFlash();
+  }
+}
+
+// ---- Settings (removeDebounce) ----
+void loadSettingsFromFlash() {
+  prefs.begin("rfid", true);
+  removeDebounce = prefs.getULong("debounce", 300);
+  prefs.end();
+}
+
+void saveSettingsToFlash() {
+  prefs.begin("rfid", false);
+  prefs.putULong("debounce", removeDebounce);
+  prefs.end();
+}
+
+// =============================================================================
+// TAG MANAGEMENT
+// =============================================================================
+bool addOrUpdateTag(char letter, uint8_t len, const uint8_t *uid) {
+  for (uint8_t i = 0; i < tagCount; i++) {
+    if (tags[i].command == letter) {
+      tags[i].len = len;
+      memcpy(tags[i].uid, uid, len);
+      return true;
+    }
+  }
+  if (tagCount >= MAX_TAGS) return false;
+  tags[tagCount].command = letter;
+  tags[tagCount].len = len;
+  memcpy(tags[tagCount].uid, uid, len);
+  tagCount++;
+  return true;
+}
+
+bool removeTagByLetter(char letter) {
+  for (uint8_t i = 0; i < tagCount; i++) {
+    if (tags[i].command == letter) {
+      for (uint8_t j = i; j < tagCount - 1; j++) {
+        tags[j] = tags[j + 1];
+      }
+      tagCount--;
+      return true;
+    }
+  }
+  return false;
+}
+
+// 'X' (unknown) aur 'Z' (no tag) reserved hain
+char getNextAvailableLetter() {
+  for (char c = 'A'; c <= 'W'; c++) {
+    bool used = false;
+    for (uint8_t i = 0; i < tagCount; i++) {
+      if (tags[i].command == c) { used = true; break; }
+    }
+    if (!used) return c;
+  }
+  return 0;
+}
+
+char identifyTag(uint8_t *uid, uint8_t len) {
+  for (uint8_t i = 0; i < tagCount; i++) {
+    if (len == tags[i].len && memcmp(uid, tags[i].uid, len) == 0) {
+      return tags[i].command;
+    }
+  }
+  return 'X';
+}
+
+String uidToHexString(uint8_t *uid, uint8_t len) {
+  String s = "";
+  for (uint8_t i = 0; i < len; i++) {
+    if (uid[i] < 0x10) s += "0";
+    s += String(uid[i], HEX);
+    if (i < len - 1) s += " ";
+  }
+  s.toUpperCase();
+  return s;
+}
+
+void printUidHex(uint8_t *uid, uint8_t len) {
+  Serial.println(uidToHexString(uid, len));
+}
+
+void listTagsSerial() {
+  Serial.println("---- Stored tags ----");
+  for (uint8_t i = 0; i < tagCount; i++) {
+    Serial.print(tags[i].command);
+    Serial.print("  (");
+    Serial.print(tags[i].len);
+    Serial.print(" bytes)  UID: ");
+    Serial.println(uidToHexString(tags[i].uid, tags[i].len));
+  }
+  Serial.print("Total: ");
+  Serial.println(tagCount);
+  Serial.println("----------------------");
+}
+
+// =============================================================================
+// SERIAL COMMANDS (Serial Monitor / PC application se, USB ke zariye)
+//   ADD            -> agla free letter khud assign hoga
+//   ADD <letter>   -> is letter par naya tag assign karo
+//   DEL <letter>   -> is letter ka tag hata do
+//   LIST           -> saare stored tags dikhao
+//   CLEAR          -> sab tags mita do
+//   CANCEL         -> "ADD" mode cancel karo
+// =============================================================================
+void handleSerialCommands() {
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c == '\n' || c == '\r') {
+      if (inputBuffer.length() > 0) {
+        processSerialCommand(inputBuffer);
+        inputBuffer = "";
+      }
+    } else {
+      inputBuffer += c;
+    }
+  }
+}
+
+void startAddMode(char letter) {
+  pendingLetter = letter;
+  currentMode = MODE_WAIT_ADD;
+  addModeStartTime = millis();
+}
+
+void processSerialCommand(String cmd) {
+  cmd.trim();
+  String upper = cmd;
+  upper.toUpperCase();
+
+  if (upper.startsWith("ADD")) {
+    String rest = cmd.substring(3);
+    rest.trim();
+    char letter;
+    if (rest.length() >= 1) {
+      letter = toupper(rest[0]);
+    } else {
+      letter = getNextAvailableLetter();
+      if (letter == 0) {
+        Serial.println("ERROR: storage full / no free letter.");
+        return;
+      }
+    }
+    startAddMode(letter);
+    Serial.print("Ab tag scan karein, letter '");
+    Serial.print(pendingLetter);
+    Serial.println("' assign hoga... (CANCEL bhejein rokne ke liye)");
+  }
+  else if (upper.startsWith("DEL")) {
+    String rest = cmd.substring(3);
+    rest.trim();
+    if (rest.length() >= 1) {
+      char letter = toupper(rest[0]);
+      if (removeTagByLetter(letter)) {
+        saveTagsToFlash();
+        Serial.print("Removed '");
+        Serial.print(letter);
+        Serial.println("'.");
+      } else {
+        Serial.println("ERROR: tag not found.");
+      }
+    } else {
+      Serial.println("Usage: DEL <letter>");
+    }
+  }
+  else if (upper == "LIST") {
+    listTagsSerial();
+  }
+  else if (upper == "CLEAR") {
+    tagCount = 0;
+    saveTagsToFlash();
+    Serial.println("Saare tags clear ho gaye.");
+  }
+  else if (upper == "CANCEL") {
+    currentMode = MODE_NORMAL;
+    Serial.println("Cancelled.");
+  }
+  else {
+    Serial.println("Commands: ADD [letter] | DEL <letter> | LIST | CLEAR | CANCEL");
+  }
+}
+
+// =============================================================================
+// WEB SERVER (WiFi se tags add/delete karne ke liye)
+// =============================================================================
+void handleRoot() {
+  String html = R"HTML(
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ESP32 RFID Manager</title>
+<style>
+  body { font-family: Arial, sans-serif; max-width: 480px; margin: 20px auto; padding: 0 15px; background:#f4f6f8; }
+  h1 { font-size: 20px; color:#222; }
+  .card { background:#fff; border-radius:10px; padding:15px; margin-bottom:15px; box-shadow:0 1px 4px rgba(0,0,0,0.1); }
+  table { width:100%; border-collapse: collapse; }
+  th, td { text-align:left; padding:8px; border-bottom:1px solid #eee; font-size:14px; }
+  button { background:#2b7cff; color:#fff; border:none; padding:10px 16px; border-radius:6px; font-size:14px; cursor:pointer; margin-top:4px;}
+  button.danger { background:#e5484d; padding:6px 12px; font-size:12px; }
+  button.secondary { background:#999; }
+  input[type=text] { padding:8px; border:1px solid #ccc; border-radius:6px; font-size:14px; width:70px; text-transform:uppercase; }
+  #status { font-size:14px; margin-top:10px; color:#444; min-height: 20px;}
+</style>
+</head>
+<body>
+  <h1>📡 ESP32 RFID Tag Manager</h1>
+
+  <div class="card">
+    <b>Naya Tag Add Karein</b><br><br>
+    Letter (optional): <input type="text" id="newLetter" maxlength="1">
+    <button onclick="startAdd()">Add Tag</button>
+    <button class="secondary" onclick="cancelAdd()">Cancel</button>
+    <div id="status"></div>
+  </div>
+
+  <div class="card">
+    <b>Settings</b><br><br>
+    Remove Debounce (ms): <input type="text" id="debounceInput" style="width:90px;">
+    <button onclick="saveSettings()">Save</button>
+    <div id="settingsStatus"></div>
+  </div>
+
+  <div class="card">
+    <b>Stored Tags (<span id="tagCount">0</span>)</b>
+    <table id="tagTable">
+      <tr><th>Letter</th><th>UID</th><th>Len</th><th></th></tr>
+    </table>
+  </div>
+
+<script>
+let polling = null;
+
+function loadTags() {
+  fetch('/api/list').then(r => r.json()).then(data => {
+    document.getElementById('tagCount').innerText = data.count;
+    let table = document.getElementById('tagTable');
+    table.innerHTML = '<tr><th>Letter</th><th>UID</th><th>Len</th><th></th></tr>';
+    data.tags.forEach(t => {
+      let row = table.insertRow();
+      row.insertCell(0).innerText = t.letter;
+      row.insertCell(1).innerText = t.uid;
+      row.insertCell(2).innerText = t.len;
+      let cell = row.insertCell(3);
+      let btn = document.createElement('button');
+      btn.innerText = 'Delete';
+      btn.className = 'danger';
+      btn.onclick = () => deleteTag(t.letter);
+      cell.appendChild(btn);
+    });
+  });
+}
+
+function startAdd() {
+  let letter = document.getElementById('newLetter').value.trim();
+  let url = '/api/add' + (letter ? ('?letter=' + encodeURIComponent(letter)) : '');
+  fetch(url).then(r => r.json()).then(data => {
+    if (data.error) {
+      document.getElementById('status').innerText = 'Error: ' + data.error;
+      return;
+    }
+    document.getElementById('status').innerText = 'Ab tag ko reader ke paas rakhein (letter: ' + data.letter + ')...';
+    pollStatus();
+  });
+}
+
+function cancelAdd() {
+  fetch('/api/cancel').then(() => {
+    if (polling) clearInterval(polling);
+    document.getElementById('status').innerText = 'Cancelled.';
+  });
+}
+
+function pollStatus() {
+  if (polling) clearInterval(polling);
+  polling = setInterval(() => {
+    fetch('/api/add/status').then(r => r.json()).then(data => {
+      if (!data.waiting) {
+        clearInterval(polling);
+        if (data.added) {
+          document.getElementById('status').innerText = '✅ Added: ' + data.letter + ' -> ' + data.uid;
+          document.getElementById('newLetter').value = '';
+          loadTags();
+        } else {
+          document.getElementById('status').innerText = 'Cancelled / timeout.';
+        }
+      }
+    });
+  }, 1000);
+}
+
+function deleteTag(letter) {
+  if (!confirm('Delete tag ' + letter + '?')) return;
+  fetch('/api/del?letter=' + encodeURIComponent(letter)).then(r => r.json()).then(() => loadTags());
+}
+
+function loadSettings() {
+  fetch('/api/settings').then(r => r.json()).then(data => {
+    document.getElementById('debounceInput').value = data.debounce;
+  });
+}
+
+function saveSettings() {
+  let val = document.getElementById('debounceInput').value.trim();
+  fetch('/api/settings?debounce=' + encodeURIComponent(val)).then(r => r.json()).then(data => {
+    document.getElementById('settingsStatus').innerText = 'Saved: ' + data.debounce + ' ms';
+  });
+}
+
+loadTags();
+loadSettings();
+
+// Background mein har 3 second baad tag list auto-refresh karo,
+// taake Serial se (ya kisi aur device se) add/delete kiya gaya tag
+// bhi bina manual refresh ke web page par dikh jaye.
+setInterval(loadTags, 3000);
+</script>
+</body>
+</html>
+)HTML";
+  server.send(200, "text/html", html);
+}
+
+void handleApiList() {
+  String json = "{\"tags\":[";
+  for (uint8_t i = 0; i < tagCount; i++) {
+    if (i > 0) json += ",";
+    json += "{\"letter\":\"" + String(tags[i].command) + "\",\"uid\":\"" +
+             uidToHexString(tags[i].uid, tags[i].len) + "\",\"len\":" + String(tags[i].len) + "}";
+  }
+  json += "],\"count\":" + String(tagCount) + "}";
+  server.send(200, "application/json", json);
+}
+
+void handleApiAdd() {
+  char letter = 0;
+  if (server.hasArg("letter")) {
+    String l = server.arg("letter");
+    l.trim();
+    if (l.length() >= 1) letter = toupper(l[0]);
+  }
+  if (letter == 0) {
+    letter = getNextAvailableLetter();
+    if (letter == 0) {
+      server.send(200, "application/json", "{\"error\":\"storage full\"}");
+      return;
+    }
+  }
+  if (letter == 'X' || letter == 'Z') {
+    server.send(200, "application/json", "{\"error\":\"X aur Z reserved hain\"}");
+    return;
+  }
+  startAddMode(letter);
+  server.send(200, "application/json", "{\"letter\":\"" + String(letter) + "\"}");
+}
+
+void handleApiAddStatus() {
+  bool waiting = (currentMode == MODE_WAIT_ADD);
+  String json = "{\"waiting\":";
+  json += waiting ? "true" : "false";
+  if (!waiting) {
+    json += ",\"added\":";
+    json += lastAddSuccess ? "true" : "false";
+    if (lastAddSuccess) {
+      json += ",\"letter\":\"" + String(lastAddLetter) + "\",\"uid\":\"" + lastAddUidStr + "\"";
+    }
+  }
+  json += "}";
+  server.send(200, "application/json", json);
+}
+
+void handleApiDel() {
+  if (!server.hasArg("letter")) {
+    server.send(200, "application/json", "{\"error\":\"letter required\"}");
+    return;
+  }
+  char letter = toupper(server.arg("letter")[0]);
+  bool ok = removeTagByLetter(letter);
+  if (ok) saveTagsToFlash();
+  server.send(200, "application/json", String("{\"success\":") + (ok ? "true" : "false") + "}");
+}
+
+void handleApiCancel() {
+  currentMode = MODE_NORMAL;
+  lastAddSuccess = false;
+  server.send(200, "application/json", "{\"ok\":true}");
+}
+
+void handleApiSettings() {
+  if (server.hasArg("debounce")) {
+    long val = server.arg("debounce").toInt();
+    if (val < 0) val = 0;
+    if (val > 60000) val = 60000;   // sanity limit: 60 sec
+    removeDebounce = (unsigned long) val;
+    saveSettingsToFlash();
+  }
+  String json = "{\"debounce\":" + String(removeDebounce) + "}";
+  server.send(200, "application/json", json);
+}
+
+// =============================================================================
+void setup() {
+  Serial.begin(9600);
+  Wire.begin(SDA_PIN, SCL_PIN);
+
+  Serial.println("PN532 start...");
+  nfc.begin();
+
+  uint32_t versiondata = nfc.getFirmwareVersion();
+  if (!versiondata) {
+    Serial.println("PN532 not found!");
+    while (1);
+  }
+
+  Serial.println("PN532 ready!");
+  nfc.SAMConfig();
+
+  loadTagsFromFlash();
+  loadSettingsFromFlash();
+
+  // ---- WiFi Access Point start ----
+  WiFi.mode(WIFI_AP);
+  WiFi.softAPConfig(AP_LOCAL_IP, AP_GATEWAY, AP_SUBNET);
+  WiFi.softAP(AP_SSID, AP_PASSWORD);
+  Serial.print("WiFi AP '");
+  Serial.print(AP_SSID);
+  Serial.println("' start ho gaya.");
+  Serial.print("Browser mein kholein: http://");
+  Serial.println(WiFi.softAPIP());
+
+  server.on("/", handleRoot);
+  server.on("/api/list", handleApiList);
+  server.on("/api/add", handleApiAdd);
+  server.on("/api/add/status", handleApiAddStatus);
+  server.on("/api/del", handleApiDel);
+  server.on("/api/cancel", handleApiCancel);
+  server.on("/api/settings", handleApiSettings);
+  server.begin();
+
+  Serial.println("Waiting for tag...");
+  Serial.println("Commands: ADD [letter] | DEL <letter> | LIST | CLEAR | CANCEL");
+}
+
+void loop() {
+  server.handleClient();
+  handleSerialCommands();
+
+  // Add-mode timeout (web ya serial, dono ke liye)
+  if (currentMode == MODE_WAIT_ADD && (millis() - addModeStartTime > ADD_MODE_TIMEOUT)) {
+    currentMode = MODE_NORMAL;
+    lastAddSuccess = false;
+    Serial.println("Add mode timeout - cancelled.");
+  }
+
+  uint8_t uid[7];
+  uint8_t uidLength;
+
+  bool success = nfc.readPassiveTargetID(
+    PN532_MIFARE_ISO14443A,
+    uid,
+    &uidLength,
+    READ_TIMEOUT
+  );
+
+  if (success) {
+    lastSeenTime = millis();
+
+    if (currentMode == MODE_WAIT_ADD) {
+      addOrUpdateTag(pendingLetter, uidLength, uid);
+      saveTagsToFlash();
+
+      lastAddSuccess = true;
+      lastAddLetter = pendingLetter;
+      lastAddUidStr = uidToHexString(uid, uidLength);
+
+      Serial.print("ADDED '");
+      Serial.print(pendingLetter);
+      Serial.print("' -> ");
+      Serial.println(lastAddUidStr);
+
+      currentMode = MODE_NORMAL;
+      lastPrinted = pendingLetter;
+      tagPresent = true;
+      delay(500); // tag uthane ke liye thoda time
+    } else {
+      char command = identifyTag(uid, uidLength);
+      if (!tagPresent || command != lastPrinted) {
+        Serial.print('*');
+        Serial.print(command);
+        Serial.println('#');
+        lastPrinted = command;
+      }
+      tagPresent = true;
+    }
+
+  } else {
+    if (tagPresent && (millis() - lastSeenTime >= removeDebounce)) {
+      tagPresent = false;
+      lastPrinted = 'X';
+      Serial.println("*Z#");
+    }
+  }
+}
