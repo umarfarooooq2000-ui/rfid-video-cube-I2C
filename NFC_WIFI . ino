@@ -44,7 +44,7 @@ static const char INDEX_HTML[] PROGMEM = R"HTMLEOF(<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#0b1220">
-<title>RFID Reader</title>
+<title>NFC Reader</title>
 <style>
 :root{--bg:#0b1220;--card:#151e2e;--card2:#1d2940;--fg:#e8eefc;--mut:#8ea0bf;
 --acc:#4ade80;--acc2:#38bdf8;--line:#26334a;--danger:#f87171}
@@ -97,7 +97,7 @@ code{font:12.5px ui-monospace,Menlo,monospace;color:var(--acc2)}
 </head>
 <body><div class="wrap">
 
-<h1>&#128225; RFID Reader <span class="pill off" id="online">connecting...</span></h1>
+<h1>&#128225; NFC Reader <span class="pill off" id="online">connecting...</span></h1>
 
 <div class="card">
   <h2>Status</h2>
@@ -1090,7 +1090,7 @@ void handleApiSettings() {
   }
   if (server.hasArg("apSsid")) {
     String s = server.arg("apSsid"); s.trim();
-    if (s.length() == 0) s = "RFID-Config";
+    if (s.length() == 0) s = "NFC-Config";
     if (s != String(apSsid)) rebootNeeded = true;
     copyStr(apSsid, sizeof(apSsid), s.c_str());
     prefs.putString("apSsid", s);
@@ -1255,9 +1255,9 @@ void handleNotFound() {
 void loadSettings() {
   prefs.begin("rfidcfg", false);
 
-  copyStr(apSsid,  sizeof(apSsid),  prefs.getString("apSsid", "RFID-Config").c_str());
+  copyStr(apSsid,  sizeof(apSsid),  prefs.getString("apSsid", "NFC-Config").c_str());
   if (prefs.isKey("apPass")) copyStr(apPass, sizeof(apPass), prefs.getString("apPass", "").c_str());
-  else                       copyStr(apPass, sizeof(apPass), "rfid1234");   // default AP password
+  else                       copyStr(apPass, sizeof(apPass), "nfc1234");   // default AP password
   apIpCfg = prefs.getString("apIp", "192.168.4.1");
 
   removeDebounce = prefs.getUShort("debounce", 300);
@@ -1291,7 +1291,7 @@ void setup() {
   Serial.begin(serialBaud);
   delay(120);
   Serial.println();
-  Serial.println("=== PN532 RFID reader (AP-only) ===");
+  Serial.println("=== PN532 NFC reader (AP-only) ===");
 
   Wire.begin(SDA_PIN, SCL_PIN);
   loadTags();
