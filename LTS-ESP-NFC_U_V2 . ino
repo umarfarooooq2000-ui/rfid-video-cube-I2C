@@ -10,7 +10,7 @@
 
 // ====================== WiFi Access Point settings =========================
 // Phone/laptop se isi naam ka WiFi connect karna hoga.
-const char *AP_SSID     = "LTS-ESP32-RFID";
+const char *AP_SSID     = "LTS-ESP32-NFC-V2";
 const char *AP_PASSWORD = "lts12345";   // kam se kam 8 characters zaroori hain
 
 // ESP32 ka apna IP address yahan se badal sakte hain (default: 192.168.4.1)
