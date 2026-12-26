@@ -1,5 +1,5 @@
 /* ============================================================================
- *  PN532 (I2C) RFID reader  +  WiFi config portal   --   ESP32
+ *  PN532 (I2C) NFC reader  +  WiFi config portal   --   ESP32
  *  ---------------------------------------------------------------------------
  *  Serial protocol (BILKUL pehle jaisa, koi change nahi):
  *      *<CMD>#   naya tag mila
@@ -7,7 +7,7 @@
  *      *X#       tag table mein nahi mila
  *
  *  Mobile se config (sirf AP mode -- koi home WiFi / STA nahi):
- *      1) Phone ki WiFi se "RFID-Config" (pass: rfid1234) se connect karo
+ *      1) Phone ki WiFi se "NFC-Config" (pass: nfc1234) se connect karo
  *      2) Browser mein kholo:  http://192.168.4.1
  *
  *  Web se kya kya ho sakta hai:
